@@ -3007,6 +3007,73 @@ pub async fn punch_udp(
     }
 }
 
+/// 主控端专用：观察被控端 punch probe 的真实源地址并 connect 到它。
+///
+/// 对称 NAT 打洞（端口扫描版）。被控端对称 NAT 向主控端发包的源端口 P_peer
+/// 是「按目的 IP 哈希」分配的，无法从 hbbs 回传的 P_hbbs 精确预测；但实测
+/// 端口固定落在约 2000~2700 的小范围内。主控端向被控端公网 IP 的这一段快速
+/// 扫描，扫描包撞上被控端 probe 正在用的端口时，防火墙会把它当成「被控端
+/// 出站会话的回包」放行，从而打通。同时主控端一直 recv_from 等待被控端
+/// probe，收到后直接回 ACK 并 connect 到其真实源地址（作为扫描的兜底）。
+pub async fn punch_observe_and_connect(
+    socket: Arc<UdpSocket>,
+    expected: SocketAddr,
+    timeout: Duration,
+) -> ResultType<SocketAddr> {
+    let tid = ((hbb_common::time_based_rand() as u64) << 32) | hbb_common::time_based_rand() as u64;
+    let probe = punch_packet(&PUNCH_PROBE, tid);
+    let mut data = [0u8; 1500];
+    // connect 不会清空接收队列，先排掉 NAT 测试等残留应答。
+    while socket.try_recv(&mut data).is_ok() {}
+
+    let deadline = Instant::now() + timeout;
+    let expected_ip = expected.ip();
+
+    const SCAN_START: u16 = 2000;
+    const SCAN_END: u16 = 2700;
+    const SCAN_BATCH: u16 = 50;
+    let mut scan_port: u16 = SCAN_START;
+    let mut next_scan = Instant::now();
+
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {
+                bail!("observe punch source timed out");
+            }
+            _ = tokio::time::sleep_until(next_scan) => {
+                for _ in 0..SCAN_BATCH {
+                    let target = SocketAddr::new(expected_ip, scan_port);
+                    socket.send_to(&probe, target).await.ok();
+                    scan_port = scan_port.wrapping_add(1);
+                    if scan_port > SCAN_END {
+                        scan_port = SCAN_START;
+                    }
+                }
+                next_scan = Instant::now() + Duration::from_millis(2);
+            }
+            res = socket.recv_from(&mut data) => {
+                match res {
+                    Ok((n, src)) => {
+                        if let Some(peer_tid) = punch_tid(&data[..n], &PUNCH_PROBE) {
+                            socket.send_to(&punch_packet(&PUNCH_ACK, peer_tid), src).await.ok();
+                            socket.connect(src).await?;
+                            log::debug!("observed punch source {}, hbbs reported {}", src, expected);
+                            return Ok(src);
+                        }
+                        if n > 0 {
+                            socket.connect(src).await?;
+                            return Ok(src);
+                        }
+                    }
+                    Err(_e) => {
+                        hbb_common::sleep(0.01).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn test_ipv6_sync() {
     #[tokio::main(flavor = "current_thread")]
     async fn func() {

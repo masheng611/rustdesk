@@ -1479,6 +1479,13 @@ impl Client {
         if let Some(udp_socket_nat) = udp_socket_nat {
             direct_futures.push(
                 async move {
+                    let observed = crate::punch_observe_and_connect(
+                        udp_socket_nat.clone(),
+                        peer,
+                        Duration::from_millis(connect_timeout),
+                    )
+                    .await?;
+                    log::info!("UDP punch observed peer at {}", observed);
                     let (conn, kcp, typ) =
                         udp_nat_connect(udp_socket_nat, "UDP", connect_timeout).await?;
                     Ok((conn, kcp, typ, true))
