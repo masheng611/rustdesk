@@ -1031,10 +1031,12 @@ impl Client {
                             webrtc_sdp_answer = ph.webrtc_sdp_answer;
                             let s = udp.0.take();
                             if udp_nat_port > 0 && ph.is_udp && s.is_some() {
-                                if let Some(s) = s {
-                                    allow_err!(s.connect(peer_addr).await);
-                                    udp.0 = Some(s);
-                                }
+                                // Keep it unconnected: under symmetric NAT the address
+                                // hbbs hands back is the peer->hbbs port P_hbbs, not the
+                                // real source port P_peer the peer probes us from.
+                                // punch_observe_and_connect observes the real source and
+                                // connects to it, so do not connect to peer_addr here.
+                                udp.0 = s;
                             }
                             let s = ipv6.0.take();
                             if !ph.socket_addr_v6.is_empty() && s.is_some() {
